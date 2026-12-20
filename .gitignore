@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.log
+*.lprof
+.env
+.env.*
+!.env.example
+
+/vcahce/benchmarks/tmp/
+/vcahce/ucloud-key-selector-*/
+/rl-key-segment-selection_multibackbone/groupbalanced_refiltered_*/
+/rl-key-segment-selection_multibackbone/heuristic_mr_refiltered_*/
+
+# Local benchmark output bundled in the archive.
+/vcahce/[ ]

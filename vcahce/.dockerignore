@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+__pycache__
+*.py[cod]
+*.log
+*.pdf
+*.json
+.env
+benchmarks/results
+results
+datasets
+tmp
+temp
+*.tar
+*.tar.gz

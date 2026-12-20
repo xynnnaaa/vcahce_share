@@ -1,0 +1,245 @@
+\documentclass[a4paper,11pt]{article}
+
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{geometry}
+\usepackage{hyperref}
+
+\geometry{margin=1in}
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue,
+  urlcolor=blue,
+  citecolor=blue
+}
+
+\newenvironment{algorithmbox}[1]{
+  \par\noindent\rule{\linewidth}{0.8pt}
+  \vspace{0.15em}
+  \noindent\textbf{#1}\par
+  \vspace{-0.25em}
+  \par\noindent\rule{\linewidth}{0.4pt}
+  \begin{minipage}{\linewidth}
+  \begin{list}{}{\setlength{\leftmargin}{1.6em}\setlength{\itemsep}{0.1em}\setlength{\parsep}{0pt}}
+}{
+  \end{list}
+  \end{minipage}
+  \vspace{-0.3em}
+  \par\noindent\rule{\linewidth}{0.4pt}
+}
+
+\title{Training Procedure for the Key Segment Selector}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Task Definition}
+
+Given a pair of already segmented prompts,
+\[
+X_A=\{x^A_1,\ldots,x^A_{n_A}\},\qquad
+X_B=\{x^B_1,\ldots,x^B_{n_B}\},
+\]
+the model selects a subset of key segments from each prompt:
+\[
+S_A\subseteq\{1,\ldots,n_A\},\qquad
+S_B\subseteq\{1,\ldots,n_B\}.
+\]
+The selected segments are concatenated in their original order, encoded by a frozen embedding model, and compared with cosine similarity to determine whether the two prompts are semantically reusable.
+
+Each training instance is represented as
+\[
+\left(X_A,X_B,c\right),
+\]
+where \(c\in\{0,1\}\) is the supervision label. In our data construction, \(c=1\) usually means that the two prompts belong to the same ID\_Set, while \(c=0\) means that they should not be treated as reusable.
+
+\section{Segment Encoding}
+
+We use a frozen BGE encoder \(E_{\mathrm{seg}}(\cdot)\) to encode each candidate segment:
+\[
+h^A_i = E_{\mathrm{seg}}(x^A_i),\qquad
+h^B_j = E_{\mathrm{seg}}(x^B_j).
+\]
+The parameters of the BGE encoder are fixed during training. Only the segment selection policy and the calibration module are updated.
+
+Since different samples may contain different numbers of segments, we use masks to indicate valid segment positions in each batch. Padding positions are never selected by the policy.
+
+\section{Pointer-Network Selection Policy}
+
+The segment selection policy is denoted by \(\pi_\theta\). It is implemented as a pointer network that sequentially selects key segments from the candidate segment set. At each step, the policy may either select one remaining segment or emit a STOP action.
+
+At decoding step \(t\), the policy outputs a probability distribution over valid candidate segments and STOP:
+\[
+\pi_\theta(a_t\mid X)=
+\mathrm{Softmax}\left(g_\theta(H, q_t)\right),
+\]
+where \(H=\{h_1,\ldots,h_n\}\) denotes the segment representations, \(q_t\) is the decoder state, and \(a_t\) is the action selected at step \(t\).
+
+During training, the action is sampled from the policy:
+\[
+a_t\sim \pi_\theta(\cdot\mid X).
+\]
+During validation and testing, greedy decoding is used:
+\[
+a_t=\arg\max_a \pi_\theta(a\mid X).
+\]
+
+Sampling during training encourages exploration of different segment combinations, while greedy decoding provides stable outputs during evaluation.
+
+\section{Concatenated Similarity}
+
+Let \(S_A\) and \(S_B\) be the selected segment sets. The selected segments are concatenated in their original order:
+\[
+x_A^{S_A}=\mathrm{Concat}\left(\{x^A_i:i\in S_A\}\right),
+\]
+\[
+x_B^{S_B}=\mathrm{Concat}\left(\{x^B_j:j\in S_B\}\right).
+\]
+
+We then encode the concatenated texts with a frozen embedding model \(E(\cdot)\), and compute cosine similarity:
+\[
+s=\cos\left(E(x_A^{S_A}),E(x_B^{S_B})\right).
+\]
+
+This score is the cosine similarity between the full embeddings of the selected and concatenated texts. It is not a MaxSim score.
+
+\section{Calibrator and Base Reward}
+
+The similarity score \(s\) is mapped into a binary-classification logit by a learnable calibrator:
+\[
+z=\gamma(s-t),
+\]
+where \(t\) is a learnable threshold and \(\gamma\) is a learnable slope.
+
+Given the binary label \(c\in\{0,1\}\), the calibration loss is
+\[
+L_{\mathrm{BCE}}=\mathrm{BCEWithLogits}(z,c).
+\]
+
+The base reward is defined as the negative BCE loss:
+\[
+R=-L_{\mathrm{BCE}}
+=-\mathrm{BCEWithLogits}(z,c).
+\]
+
+A smaller BCE indicates a more accurate prediction. Therefore, a larger \(R=-L_{\mathrm{BCE}}\) corresponds to a better segment selection.
+
+\section{Length Penalty and Generic-Word Penalty}
+
+To discourage the model from selecting too many irrelevant segments, we introduce a length penalty:
+\[
+P_l=\lambda_l\frac{k}{n},
+\]
+where \(k\) is the number of selected segments and \(n\) is the maximum number of selectable positions.
+
+We also introduce a generic-word penalty to discourage the selection of function words or polite phrases, such as ``the'', ``please'', ``hello'', or their Chinese equivalents:
+\[
+P_g=\lambda_g\frac{m}{k},
+\]
+where \(m\) is the number of selected generic or polite segments.
+
+Domain-specific entities are not penalized. For example, words such as ``refund'', ``account manager'', ``server'', ``traffic package'', and ``WeChat'' are treated as meaningful business entities.
+
+The final reward passed to REINFORCE is
+\[
+R'=R-P_l-P_g.
+\]
+
+\section{REINFORCE Objective}
+
+Segment selection is a discrete decision process, so gradients cannot be back-propagated directly through the selected actions. We therefore use REINFORCE to update the policy.
+
+Let the sampled action sequence be
+\[
+a=(a_1,\ldots,a_T).
+\]
+Its log probability is
+\[
+\log\pi_\theta(a\mid X)=\sum_{t=1}^{T}\log\pi_\theta(a_t\mid X).
+\]
+
+To reduce variance, we use a baseline. Let \(R'_{\mathrm{sample}}\) be the reward obtained by the sampled actions, and \(R'_{\mathrm{greedy}}\) be the reward obtained by the greedy actions. The advantage is
+\[
+A=R'_{\mathrm{sample}}-R'_{\mathrm{greedy}}.
+\]
+
+The policy-gradient loss is
+\[
+L_{\mathrm{RL}}=-A\log\pi_\theta(a\mid X).
+\]
+
+If \(A>0\), the sampled action sequence is better than the greedy baseline, and minimizing \(L_{\mathrm{RL}}\) increases its probability. If \(A<0\), the sampled sequence is worse, and minimizing \(L_{\mathrm{RL}}\) decreases its probability.
+
+\section{Overall Loss}
+
+The overall training objective combines the policy-gradient loss and the calibration loss:
+\[
+L=L_{\mathrm{RL}}+\lambda_{\mathrm{BCE}}L_{\mathrm{BCE}}.
+\]
+
+Here, \(L_{\mathrm{RL}}\) updates the segment selection policy, while \(L_{\mathrm{BCE}}\) updates the calibrator parameters \(t\) and \(\gamma\).
+
+If entropy regularization is enabled, the objective can be written as
+\[
+L=L_{\mathrm{RL}}+\lambda_{\mathrm{BCE}}L_{\mathrm{BCE}}
+-\lambda_H H(\pi_\theta),
+\]
+where \(H(\pi_\theta)\) is the entropy of the policy distribution. The entropy term encourages exploration and prevents the policy from collapsing too early.
+
+\section{Training Algorithm}
+
+\begin{algorithmbox}{Algorithm 1 Training the key segment selector via offline RL}
+\item[\textbf{Input:}] A training set of segmented prompt pairs
+\(\mathcal{D}=\{(X_A,X_B,c)\}\); the frozen embedding model \(E\);
+the policy model \(\pi_\theta(\cdot\mid X)\).
+\item[\textbf{for} \(t=1\) to \(T\) \textbf{do}]
+\item \quad Sample a mini-batch \((X_A,X_B,c)\) from \(\mathcal{D}\).
+\item \quad Encode all candidate segments in \(X_A\) and \(X_B\) with the frozen encoder.
+\item \quad Sample segment subsets \(S_A,S_B\) from \(\pi_\theta(\cdot\mid X_A)\) and
+\(\pi_\theta(\cdot\mid X_B)\).
+\item \quad Concatenate the selected segments and compute \(s=\cos(E(x_A^{S_A}),E(x_B^{S_B}))\).
+\item \quad Compute the calibrated logit \(z=\gamma(s-t)\).
+\item \quad Compute the base reward \(R=-\mathrm{BCEWithLogits}(z,c)\).
+\item \quad Apply the penalties \(P_l,P_g\), and obtain \(R'=R-P_l-P_g\).
+\item \quad Compute the greedy baseline reward \(R'_{\mathrm{greedy}}\).
+\item \quad Compute the advantage \(A=R'_{\mathrm{sample}}-R'_{\mathrm{greedy}}\).
+\item \quad Update \(\theta\) by minimizing \(L_{\mathrm{RL}}+\lambda_{\mathrm{BCE}}L_{\mathrm{BCE}}\).
+\item[\textbf{end for}]
+\end{algorithmbox}
+
+\section{Training and Validation}
+
+The training set is shuffled, while the validation and test sets are kept in a fixed order. After each epoch, greedy selection is used to evaluate validation reward, BCE, and accuracy.
+
+Since the base reward is the negative BCE loss, validation reward is often negative. A value closer to zero indicates a smaller BCE and better performance.
+
+Early stopping monitors validation reward with a maximization criterion:
+\[
+\text{higher validation reward is better}.
+\]
+Training stops if the validation reward does not improve for a predefined number of epochs.
+
+\section{Implementation Files}
+
+The main implementation files are listed below:
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+File & Description \\
+\midrule
+\texttt{model.py} & Frozen BGE encoder, pointer network, and calibrator \\
+\texttt{data.py} & JSONL data loading \\
+\texttt{KeySegmentGenerator.py} & TensorDict batch construction \\
+\texttt{KeySegmentEnv.py} & Environment, action space, and reward computation \\
+\texttt{KeySegmentPolicy.py} & RL4CO-compatible pointer policy \\
+\texttt{KeySegmentREINFORCE.py} & REINFORCE, reward shaping, and BCE loss \\
+\texttt{train\_key\_segment\_selector\_rl4co.py} & Training entry point \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}

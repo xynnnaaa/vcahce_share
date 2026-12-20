@@ -1,0 +1,193 @@
+\documentclass[11pt]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{microtype}
+
+\title{Training Procedure for the Native Two-Layer Transformer Segment Selector}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\subsection{Training the Native Two-Layer Transformer Segment Selector}
+
+Let the segmented prompt dataset be
+$\mathcal{D}=\{(x_i,\mathcal{S}_i,c_i)\}_{i=1}^{N}$, where $x_i$ is the
+original prompt, $\mathcal{S}_i=(s_{i,1},\ldots,s_{i,n_i})$ is its candidate
+segment sequence, and $c_i$ is its \texttt{ID\_Set}.  Two prompts with the
+same \texttt{ID\_Set} are treated as response-equivalent.  The pair label is
+$y=1$ for equivalent prompts and $y=0$ otherwise.
+
+\begin{algorithm}[t]
+\caption{Construction of Positive and Negative Training Pairs}
+\label{alg:pair-construction}
+\begin{algorithmic}[1]
+\Require Segmented rows $\mathcal{D}$; split ratios
+$r_{\mathrm{tr}},r_{\mathrm{va}},r_{\mathrm{te}}$; negatives per positive
+$\rho$; positive-pair cap $M$; random seed $\xi$
+\Ensure Pair sets $\mathcal{P}_{\mathrm{tr}}$,
+$\mathcal{P}_{\mathrm{va}}$, and $\mathcal{P}_{\mathrm{te}}$
+\State Shuffle the source rows in $\mathcal{D}$ using $\xi$
+\State Split the rows into disjoint subsets
+$\mathcal{D}_{\mathrm{tr}},\mathcal{D}_{\mathrm{va}},\mathcal{D}_{\mathrm{te}}$
+according to $r_{\mathrm{tr}},r_{\mathrm{va}},r_{\mathrm{te}}$
+\For{$q\in\{\mathrm{tr},\mathrm{va},\mathrm{te}\}$}
+    \State Group $\mathcal{D}_q$ by \texttt{ID\_Set}:
+    $G_c=\{i:c_i=c\}$
+    \State $\mathcal{P}_q^{+}\gets\varnothing$
+    \ForAll{$G_c$ with $|G_c|\ge 2$}
+        \State $C_c\gets\{(i,j):i,j\in G_c,\ i<j\}$
+        \If{$M>0$ and $|C_c|>M$}
+            \State Uniformly sample $M$ distinct pairs from $C_c$
+        \EndIf
+        \ForAll{$(i,j)\in C_c$}
+            \State Add $(\mathcal{S}_i,\mathcal{S}_j,y=1)$ to
+            $\mathcal{P}_q^{+}$
+        \EndFor
+    \EndFor
+    \State $\mathcal{P}_q^{-}\gets\varnothing$
+    \ForAll{$(\mathcal{S}_i,\mathcal{S}_j,1)\in\mathcal{P}_q^{+}$,
+    repeated approximately $\rho$ times}
+        \State Select anchor $a$ from $\{i,j\}$
+        \State Select $b$ from an eligible group satisfying $c_b\ne c_a$
+        \Comment{random negative by default}
+        \If{hard-negative mining is enabled}
+            \State Encode prompts with the frozen encoder and select a
+            high-cosine cross-\texttt{ID\_Set} candidate $b$
+            \State Fall back to random sampling if no valid hard negative exists
+        \EndIf
+        \State Add $(\mathcal{S}_a,\mathcal{S}_b,y=0)$ to
+        $\mathcal{P}_q^{-}$
+    \EndFor
+    \State $\mathcal{P}_q\gets
+    \operatorname{Shuffle}(\mathcal{P}_q^{+}\cup\mathcal{P}_q^{-})$
+\EndFor
+\State \Return $\mathcal{P}_{\mathrm{tr}}$,
+$\mathcal{P}_{\mathrm{va}}$, $\mathcal{P}_{\mathrm{te}}$
+\end{algorithmic}
+\end{algorithm}
+
+For a prompt $x$ with candidate segments
+$\mathcal{S}=(s_1,\ldots,s_n)$, the frozen BGE encoder $E$ first produces
+normalized segment embeddings $z_j=E(s_j)$.  The original selector projects
+these embeddings and contextualizes them with a two-layer Transformer encoder:
+\begin{equation}
+    (h_1,\ldots,h_n)
+    =\operatorname{Transformer}^{(2)}
+    (W_{\mathrm{in}}z_1,\ldots,W_{\mathrm{in}}z_n).
+\end{equation}
+
+\begin{algorithm}[t]
+\caption{Native Two-Layer Transformer Pointer Selection}
+\label{alg:pointer-selection}
+\begin{algorithmic}[1]
+\Require Candidate segments $\mathcal{S}=(s_1,\ldots,s_n)$; frozen encoder
+$E$; policy parameters $\theta$; maximum selections $K$; decoding mode
+$m\in\{\textsc{Sample},\textsc{Greedy}\}$
+\Ensure Selection $A$; trajectory log-likelihood $\ell$; entropy $H$
+\State $z_j\gets E(s_j)$ for $j=1,\ldots,n$
+\State $(h_1,\ldots,h_n)\gets
+\operatorname{Transformer}^{(2)}(W_{\mathrm{in}}z_1,\ldots,W_{\mathrm{in}}z_n)$
+\State $q_0\gets n^{-1}\sum_{j=1}^{n}h_j$,
+$d_0\gets z_{\mathrm{start}}$, $A\gets\varnothing$,
+$\ell\gets0$, $H\gets0$
+\For{$t=1,\ldots,\min(K,n)$}
+    \State $q_t\gets\operatorname{GRUCell}(d_{t-1},q_{t-1})$
+    \ForAll{$j\notin A$}
+        \State $u_{t,j}\gets
+        (W_kh_j)^{\top}(W_qq_t)/\sqrt{d_h}$
+    \EndFor
+    \State $u_{t,\mathrm{stop}}\gets w_{\mathrm{stop}}^{\top}q_t+b_{\mathrm{stop}}$
+    \State Mask selected or padded candidates; mask \textsc{Stop} until at
+    least one segment has been selected
+    \State $\pi_t\gets\operatorname{softmax}(u_t)$
+    \State $a_t\gets\operatorname{Sample}(\pi_t)$ if
+    $m=\textsc{Sample}$, otherwise $a_t\gets\arg\max_a\pi_t(a)$
+    \State $\ell\gets\ell+\log\pi_t(a_t)$,
+    $H\gets H+\mathcal{H}(\pi_t)$
+    \If{$a_t=\textsc{Stop}$}
+        \State \textbf{break}
+    \EndIf
+    \State $A\gets A\cup\{a_t\}$; $d_t\gets z_{a_t}$
+\EndFor
+\State Sort $A$ by original segment position
+\State \Return $A,\ell,H$
+\end{algorithmic}
+\end{algorithm}
+
+The selected segments are restored to their original order, concatenated, and
+encoded again by the same frozen encoder:
+\begin{align}
+    \widetilde{x}^{(A)} &=
+    \operatorname{Concat}\bigl(s_j:j\in\operatorname{Sort}(A)\bigr),\\
+    e^{(A)} &= E\bigl(\widetilde{x}^{(A)}\bigr),\\
+    s(x_a,x_b) &=
+    \cos\bigl(e_a^{(A_a)},e_b^{(A_b)}\bigr).
+\end{align}
+The trainable sigmoid calibrator maps similarity to a binary-classification
+logit:
+\begin{equation}
+    g_{\phi}(s)=\exp(\eta)(s-\tau),
+\end{equation}
+where $\phi=\{\tau,\eta\}$ contains a learnable threshold and scale.
+
+\begin{algorithm}[t]
+\caption{REINFORCE Training with a Greedy Self-Critical Baseline}
+\label{alg:native-training}
+\begin{algorithmic}[1]
+\Require Training pairs $\mathcal{P}_{\mathrm{tr}}$; validation pairs
+$\mathcal{P}_{\mathrm{va}}$; frozen encoder $E$; two-layer pointer policy
+$\pi_{\theta}$; calibrator $g_{\phi}$; weights
+$\lambda_{\mathrm{BCE}},\lambda_H$
+\Ensure Trained parameters $\theta,\phi$
+\For{epoch $=1,\ldots,T$}
+    \ForAll{mini-batches
+    $\mathcal{B}=\{(\mathcal{S}_a^i,\mathcal{S}_b^i,y_i)\}$}
+        \ForAll{$i\in\mathcal{B}$}
+            \State Sample
+            $(A_a^i,\ell_a^i,H_a^i)\sim\pi_{\theta}(\mathcal{S}_a^i)$ and
+            $(A_b^i,\ell_b^i,H_b^i)\sim\pi_{\theta}(\mathcal{S}_b^i)$
+            \State Re-encode the selected text and compute
+            $s_i=\cos(e_a^{(A_a^i)},e_b^{(A_b^i)})$
+            \State $o_i\gets g_{\phi}(s_i)$
+            \State $L_{\mathrm{BCE}}^i\gets
+            -y_i\log\sigma(o_i)-(1-y_i)\log(1-\sigma(o_i))$
+            \State $R_i\gets-\operatorname{stopgrad}(L_{\mathrm{BCE}}^i)$
+            \Comment{optionally subtract length/generic-word penalties}
+            \State Greedily decode $\bar A_a^i,\bar A_b^i$ with
+            $\pi_{\theta}$, and compute the baseline
+            $\bar R_i=-\operatorname{BCE}!left(
+            g_{\phi}(\bar s_i),y_i\right)$ without gradients
+            \State $\Delta_i\gets R_i-\bar R_i$
+        \EndFor
+        \State $L_{\mathrm{RL}}\gets-rac{1}{|\mathcal{B}|}
+        \sum_i\operatorname{stopgrad}(\Delta_i)(\ell_a^i+\ell_b^i)$
+        \State $L\gets L_{\mathrm{RL}}
+        +\lambda_{\mathrm{BCE}}\frac{1}{|\mathcal{B}|}\sum_iL_{\mathrm{BCE}}^i
+        -\lambda_H\frac{1}{|\mathcal{B}|}\sum_i(H_a^i+H_b^i)$
+        \State Update $\theta$ and $\phi$ using AdamW on $\nabla L$;
+        keep $E$ frozen and clip the gradient norm
+    \EndFor
+    \State Evaluate with greedy decoding on $\mathcal{P}_{\mathrm{va}}$
+    \State Save the checkpoint with the highest validation reward; stop early
+    after the patience limit
+\EndFor
+\State \Return $\theta,\phi$
+\end{algorithmic}
+\end{algorithm}
+
+Positive and negative pairs enter the same mini-batches.  Their labels affect
+both the calibrator and the policy: for $y=1$, minimizing BCE rewards segment
+choices that produce a high calibrated similarity; for $y=0$, it rewards
+choices that produce a low calibrated similarity.  Because the encoder is
+frozen and segment selection is discrete, the selection policy receives this
+signal through REINFORCE, while the calibrator is optimized directly by the
+BCE term.
+
+\end{document}

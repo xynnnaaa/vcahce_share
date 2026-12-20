@@ -1,0 +1,88 @@
+\documentclass[11pt]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[a4paper,margin=1in]{geometry}
+
+\begin{document}
+
+\begin{algorithm}[t]
+\caption{Dynamic Construction of Training Pairs}
+\label{alg:dynamic-pairs}
+\begin{algorithmic}[1]
+\Statex \textbf{Input:} Segmented prompts
+$\mathcal{D}=\{(\mathcal{S}_i,c_i,k_i)\}_{i=1}^{N}$, where $c_i$ is the
+\texttt{ID\_Set} and $k_i$ is the prompt key; explicit negative relations
+$\mathcal{E}^{-}$; anchor draws per epoch $D$
+\Statex \textbf{Output:} Dynamically sampled pair set $\mathcal{P}$
+\State Group prompts by \texttt{ID\_Set} and recover all unique prompt keys
+\ForAll{prompt keys $k_i$}
+    \State Construct the positive pool
+    $C_i^{+}=\{k_j\mid c_j=c_i,\ k_j\neq k_i,
+    (k_i,k_j)\notin\mathcal{E}^{-}\}$
+    \State Construct the negative pool
+    $C_i^{-}=\{k_j\mid k_j\neq k_i,\ c_j\neq c_i
+    \text{ or }(k_i,k_j)\in\mathcal{E}^{-}\}$
+\EndFor
+\State Retain eligible anchors
+$\mathcal{A}=\{k_i\mid |C_i^{+}|>0\land |C_i^{-}|>0\}$
+\State $\mathcal{P}\gets\varnothing$
+\For{$d=1$ to $D$}
+    \State Draw anchor $k_a$ from $\mathcal{A}$
+    \State Sample $k_p\sim\operatorname{Uniform}(C_a^{+})$ and
+    $k_n\sim\operatorname{Uniform}(C_a^{-})$
+    \State Add $(\mathcal{S}_a,\mathcal{S}_p,y=1)$ and
+    $(\mathcal{S}_a,\mathcal{S}_n,y=0)$ to $\mathcal{P}$
+\EndFor
+\State \Return $\mathcal{P}$ \Comment{$D$ positive and $D$ negative pairs}
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[t]
+\caption{Training the Segment Selection Policy via REINFORCE}
+\label{alg:selector-training}
+\begin{algorithmic}[1]
+\Statex \textbf{Input:} Segmented prompt set $\mathcal{D}$; frozen encoder
+$E$; segment selection policy $\pi_{\Theta}$; sigmoid calibrator $g_{\phi}$
+\Statex \textbf{Output:} Trained selector parameters $\Theta$ and calibrator
+parameters $\phi$
+\For{$e=1$ to $T$}
+    \State Construct $\mathcal{P}_e$ using Algorithm~\ref{alg:dynamic-pairs}
+    \ForAll{mini-batches
+    $\mathcal{B}=\{(\mathcal{S}_a,\mathcal{S}_b,y)\}$ in $\mathcal{P}_e$}
+    \State Encode every candidate segment using the frozen encoder $E$
+    \State Compute the selection distribution over candidate segments using
+    $\pi_{\Theta}$
+    \State Sample segment selections
+    $A_a\sim\pi_{\Theta}(\cdot\mid\mathcal{S}_a)$ and
+    $A_b\sim\pi_{\Theta}(\cdot\mid\mathcal{S}_b)$ without replacement
+    \State Restore the selected segments to their original order, concatenate
+    them, and re-encode them with $E$
+    \State Compute cosine similarity
+    $s=\cos(E(\mathcal{S}_a[A_a]),E(\mathcal{S}_b[A_b]))$
+    \State Compute classification logit $o=g_{\phi}(s)$ and
+    $L_{\mathrm{BCE}}=\operatorname{BCEWithLogits}(o,y)$
+    \State Set the sampled reward
+    $R=-L_{\mathrm{BCE}}-P_{\mathrm{sel}}$
+    \State Greedily select $\bar A_a,\bar A_b$ with $\pi_{\Theta}$ and compute
+    the self-critical baseline $\bar R$
+    \State Compute advantage $\Delta=R-\bar R$
+    \State Compute
+    $L_{\mathrm{RL}}=-\Delta\bigl[
+    \log\pi_{\Theta}(A_a\mid\mathcal{S}_a)+
+    \log\pi_{\Theta}(A_b\mid\mathcal{S}_b)\bigr]$
+    \State Update $\Theta$ and $\phi$ by minimizing
+    $L=L_{\mathrm{RL}}+\lambda_{\mathrm{BCE}}L_{\mathrm{BCE}}
+    -\lambda_H\mathcal{H}(\pi_{\Theta})$
+    \EndFor
+    \State Evaluate the selector by greedy decoding on the validation set and
+    save the checkpoint with the highest validation reward
+\EndFor
+\State \Return $\Theta,\phi$
+\end{algorithmic}
+\end{algorithm}
+
+\end{document}

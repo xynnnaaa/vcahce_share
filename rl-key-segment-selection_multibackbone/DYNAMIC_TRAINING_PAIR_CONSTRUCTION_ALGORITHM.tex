@@ -1,0 +1,63 @@
+\documentclass[11pt]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[a4paper,margin=1in]{geometry}
+
+\begin{document}
+
+\begin{algorithm}[t]
+\caption{Dynamic Construction of Positive and Negative Training Pairs}
+\label{alg:dynamic-pair-construction}
+\begin{algorithmic}[1]
+\Statex \textbf{Input:} Prompt records
+$\mathcal{D}=\{(x_i,\mathcal{S}_i,c_i,k_i)\}_{i=1}^{N}$, where
+$\mathcal{S}_i$ denotes the candidate segments, $c_i$ is the
+\texttt{ID\_Set}, and $k_i$ is the unique prompt key; explicit negative
+relations $\mathcal{E}^{-}$; anchor draws per epoch $D$
+\Statex \textbf{Output:} Dynamically sampled pair set $\mathcal{P}$
+\State Recover the unique prompt set $\mathcal{X}$ from the existing pair
+records using prompt key $k_i$
+\State Group prompt keys by \texttt{ID\_Set}:
+$G_c\gets\{k_i\mid c_i=c\}$
+\ForAll{prompt keys $k_i\in\mathcal{X}$}
+    \State Construct the positive candidate pool
+    \Statex \hspace{1em}$C_i^{+}\gets
+    \{k_j\mid k_j\in G_{c_i},\ k_j\neq k_i,
+    (k_i,k_j)\notin\mathcal{E}^{-}\}$
+    \State Construct the negative candidate pool
+    \Statex \hspace{1em}$C_i^{-}\gets
+    \{k_j\mid k_j\neq k_i,\ c_j\neq c_i
+    \text{ or }(k_i,k_j)\in\mathcal{E}^{-}\}$
+\EndFor
+\State Retain eligible anchors
+$\mathcal{A}\gets\{k_i\mid |C_i^{+}|>0\ \land\ |C_i^{-}|>0\}$
+\For{each training epoch}
+    \State $\mathcal{P}\gets\varnothing$
+    \For{$d=1$ to $D$}
+        \State Draw an anchor $k_a$ from $\mathcal{A}$
+        \State Randomly sample $k_p\sim\operatorname{Uniform}(C_a^{+})$
+        \State Randomly sample $k_n\sim\operatorname{Uniform}(C_a^{-})$
+        \State Generate a shared group identifier $g_d$ for this anchor draw
+        \State Add positive pair
+        $(\mathcal{S}_a,\mathcal{S}_p,y=1,g_d)$ to $\mathcal{P}$
+        \State Add negative pair
+        $(\mathcal{S}_a,\mathcal{S}_n,y=0,g_d)$ to $\mathcal{P}$
+    \EndFor
+    \State Use the resulting $2D$ pairs to train the segment selection policy
+    during the current epoch
+\EndFor
+\State \Return $\mathcal{P}$
+\end{algorithmic}
+\end{algorithm}
+
+For every anchor draw, the sampler generates exactly one positive pair and one
+negative pair.  Consequently, $D$ anchor draws produce $D$ positive pairs and
+$D$ negative pairs, giving $2D$ training pairs per epoch with a $1{:}1$ class
+ratio.  The partners are sampled again in every epoch, allowing one anchor to
+be combined with different positive and negative prompts over time.
+
+\end{document}
